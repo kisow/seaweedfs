@@ -98,6 +98,9 @@ func (c *commandVolumeFsck) Help() string {
 		Chunks are uploaded to volume servers before metadata is committed to filer.
 		A newly uploaded chunk may appear as orphan if metadata commit is still pending.
 		The default 5h cutoff provides sufficient buffer for metadata commits.
+		A volume vacuumed after its index was copied is not purged in that run: the
+		offsets in the copy no longer locate the needles whose time is checked. It is
+		checked again on the next run.
 
 	Step 2 reads the filer from one consistent snapshot when its store supports
 	that (the SQL stores do), so a file renamed while the filer is being read is
@@ -245,10 +248,11 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 					delete(volumeIdToVInfo, volumeId)
 					continue
 				}
-				err = c.collectOneVolumeFileIds(dataNodeId, volumeId, vinfo)
+				vinfo.compactionRevision, err = c.collectOneVolumeFileIds(dataNodeId, volumeId, vinfo)
 				if err != nil {
 					return fmt.Errorf("failed to collect file ids from volume %d on %s: %v", volumeId, vinfo.server, err)
 				}
+				volumeIdToVInfo[volumeId] = vinfo
 			}
 			if *c.verbose {
 				fmt.Fprintf(c.writer, "dn %+v filtered %d volumes and locations.\n", dataNodeId, len(dataNodeVolumeIdToVInfo[dataNodeId]))
@@ -460,6 +464,7 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 	// read-only state across replicas: if one replica was RO and another RW,
 	// the deferred cleanup would mark the originally-RW replica RO too.
 	readOnlyServerReplicas := make(map[uint32][]pb.ServerAddress)
+	volumeReplicas := make(map[uint32][]VInfo)
 	// Phase 1: collect orphan fids from every replica of every volume.
 	// The purge step runs in Phase 2, AFTER every replica has contributed.
 	// Running purge inside this loop (as the original code did) meant the
@@ -491,6 +496,7 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 				}
 			}
 			isEcVolumeReplicas[volumeId] = vinfo.isEcVolume
+			volumeReplicas[volumeId] = append(volumeReplicas[volumeId], vinfo)
 			if vinfo.isReadOnly {
 				readOnlyServerReplicas[volumeId] = append(readOnlyServerReplicas[volumeId], vinfo.server)
 			}
@@ -509,6 +515,14 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 			}
 			if isEcVolumeReplicas[volumeId] {
 				fmt.Fprintf(c.writer, "skip purging for Erasure Coded volume %d.\n", volumeId)
+				continue
+			}
+			// A vacuum that committed after the .idx copy moved every needle, so
+			// the AppendAtNs read for the cutoff filter may belong to another
+			// needle. Leave this volume to the next run instead of purging.
+			if changed := c.volumeCompactedSince(volumeId, volumeReplicas[volumeId]); len(changed) > 0 {
+				fmt.Fprintf(c.writer, "skip purging volume %d: compacted during the check (%s)\n", volumeId, strings.Join(changed, "; "))
+				skippedVolumeIds = append(skippedVolumeIds, volumeId)
 				continue
 			}
 			// Call out to a closure per volume so the deferred "mark
@@ -590,42 +604,64 @@ func (c *commandVolumeFsck) purgeOneVolume(volumeId uint32, orphanReplicaFileIds
 	return nil
 }
 
-func (c *commandVolumeFsck) collectOneVolumeFileIds(dataNodeId string, volumeId uint32, vinfo VInfo) error {
+// collectOneVolumeFileIds copies the volume's .idx (or .ecx) into the temp
+// folder and returns the compaction revision the copy belongs to. The copy is
+// pinned to that revision: a vacuum committed between reading the revision and
+// copying makes the volume server reject the copy, and the copy is retried.
+func (c *commandVolumeFsck) collectOneVolumeFileIds(dataNodeId string, volumeId uint32, vinfo VInfo) (compactionRevision uint32, err error) {
 
 	if *c.verbose {
 		fmt.Fprintf(c.writer, "collecting volume %d file ids from %s ...\n", volumeId, vinfo.server)
 	}
 
-	return operation.WithVolumeServerClient(false, vinfo.server, c.env.option.GrpcDialOption,
+	err = operation.WithVolumeServerClient(false, vinfo.server, c.env.option.GrpcDialOption,
 		func(volumeServerClient volume_server_pb.VolumeServerClient) error {
 			ext := ".idx"
 			if vinfo.isEcVolume {
 				ext = ".ecx"
 			}
 
-			copyFileClient, err := volumeServerClient.CopyFile(context.Background(), &volume_server_pb.CopyFileRequest{
-				VolumeId:                 volumeId,
-				Ext:                      ext,
-				CompactionRevision:       math.MaxUint32,
-				StopOffset:               math.MaxInt64,
-				Collection:               vinfo.collection,
-				IsEcVolume:               vinfo.isEcVolume,
-				IgnoreSourceFileNotFound: false,
-			})
-			if err != nil {
-				return fmt.Errorf("failed to start copying volume %d%s: %v", volumeId, ext, err)
-			}
-
 			var buf bytes.Buffer
-			for {
-				resp, err := copyFileClient.Recv()
+			for attempt := 1; ; attempt++ {
+				pinnedRevision := uint32(math.MaxUint32)
+				if !vinfo.isEcVolume {
+					status, err := volumeServerClient.ReadVolumeFileStatus(context.Background(), &volume_server_pb.ReadVolumeFileStatusRequest{VolumeId: volumeId})
+					if err != nil {
+						return fmt.Errorf("failed to read volume %d status: %v", volumeId, err)
+					}
+					pinnedRevision = status.CompactionRevision
+				}
+				copyFileClient, err := volumeServerClient.CopyFile(context.Background(), &volume_server_pb.CopyFileRequest{
+					VolumeId:                 volumeId,
+					Ext:                      ext,
+					CompactionRevision:       pinnedRevision,
+					StopOffset:               math.MaxInt64,
+					Collection:               vinfo.collection,
+					IsEcVolume:               vinfo.isEcVolume,
+					IgnoreSourceFileNotFound: false,
+				})
+				if err != nil {
+					return fmt.Errorf("failed to start copying volume %d%s: %v", volumeId, ext, err)
+				}
+
+				buf.Reset()
+				for err == nil {
+					var resp *volume_server_pb.CopyFileResponse
+					if resp, err = copyFileClient.Recv(); err == nil {
+						buf.Write(resp.FileContent)
+					}
+				}
 				if errors.Is(err, io.EOF) {
+					if !vinfo.isEcVolume {
+						compactionRevision = pinnedRevision
+					}
 					break
 				}
-				if err != nil {
-					return err
+				if isVolumeCompactedError(err) && attempt < 3 {
+					fmt.Fprintf(c.writer, "volume %d on %s was compacted while copying its index, retrying\n", volumeId, vinfo.server)
+					continue
 				}
-				buf.Write(resp.FileContent)
+				return err
 			}
 			idxFilename := getVolumeFileIdFile(c.tempFolder, dataNodeId, volumeId)
 			err = writeToFile(buf.Bytes(), idxFilename)
@@ -635,7 +671,38 @@ func (c *commandVolumeFsck) collectOneVolumeFileIds(dataNodeId string, volumeId 
 
 			return nil
 		})
+	return
+}
 
+func isVolumeCompactedError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "is compacted")
+}
+
+// volumeCompactedSince reports the replicas whose compaction revision no
+// longer matches the one their .idx copy was taken at. Reading a needle's
+// metadata at an offset from such a copy may describe a different needle,
+// so the time-based orphan filter cannot be trusted for these volumes.
+func (c *commandVolumeFsck) volumeCompactedSince(volumeId uint32, replicas []VInfo) (changed []string) {
+	for _, vinfo := range replicas {
+		if vinfo.isEcVolume {
+			continue
+		}
+		err := operation.WithVolumeServerClient(false, vinfo.server, c.env.option.GrpcDialOption,
+			func(volumeServerClient volume_server_pb.VolumeServerClient) error {
+				status, err := volumeServerClient.ReadVolumeFileStatus(context.Background(), &volume_server_pb.ReadVolumeFileStatusRequest{VolumeId: volumeId})
+				if err != nil {
+					return err
+				}
+				if status.CompactionRevision != vinfo.compactionRevision {
+					changed = append(changed, fmt.Sprintf("%s revision %d -> %d", vinfo.server, vinfo.compactionRevision, status.CompactionRevision))
+				}
+				return nil
+			})
+		if err != nil {
+			changed = append(changed, fmt.Sprintf("%s status unavailable: %v", vinfo.server, err))
+		}
+	}
+	return changed
 }
 
 type Item struct {
@@ -992,6 +1059,9 @@ type VInfo struct {
 	collection string
 	isEcVolume bool
 	isReadOnly bool
+	// compactionRevision of the volume when its .idx was copied; a later
+	// vacuum changes it and moves every needle offset the copy refers to.
+	compactionRevision uint32
 }
 
 func (c *commandVolumeFsck) collectVolumeIds() (volumeIdToServer map[string]map[uint32]VInfo, err error) {
